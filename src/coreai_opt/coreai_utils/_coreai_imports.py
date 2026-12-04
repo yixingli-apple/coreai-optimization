@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import re
 import typing
 from typing import Any, cast
 
@@ -56,6 +57,38 @@ def _infer_np_dtype_from_ranked_tensor_type(
     return None
 
 
+_DENSE_RESOURCE_RE = re.compile(r"dense_resource<(\w+)>")
+_RESOURCE_BLOB_RE = re.compile(r'(\w+): "0x([0-9A-Fa-f]+)"')
+# Printed dense-resource blobs start with a 4-byte alignment header before the raw data.
+_BLOB_HEADER_BYTES = 4
+
+# Single-slot cache: (module op, {resource name: hex blob}). Printing the module is O(model size),
+# so reuse it across the many constants read from the same module.
+_resource_cache: tuple[Any, dict[str, str]] | None = None
+
+
+def _read_dense_resource_bytes(constant_op: Any, total_bytes: int) -> npt.NDArray[np.uint8]:
+    """Read a dense-resource constant's raw bytes from the module's printed resource section."""
+    global _resource_cache  # noqa: PLW0603
+
+    match = _DENSE_RESOURCE_RE.search(str(constant_op.attributes["value"]))
+    if match is None:
+        err_msg = f"Expected a dense_resource attribute, but got {constant_op.attributes['value']}"
+        raise ValueError(err_msg)
+    name = match.group(1)
+
+    module_op = constant_op
+    while module_op.name != "builtin.module":
+        module_op = module_op.parent
+
+    if _resource_cache is None or _resource_cache[0] != module_op or name not in _resource_cache[1]:
+        blobs = {m.group(1): m.group(2) for m in _RESOURCE_BLOB_RE.finditer(module_op.get_asm())}
+        _resource_cache = (module_op, blobs)
+
+    blob = bytes.fromhex(_resource_cache[1][name])
+    return np.frombuffer(blob, dtype=np.uint8, offset=_BLOB_HEADER_BYTES, count=total_bytes).copy()
+
+
 def _get_constant_value_as_np_array(
     constant_op: Any,
 ) -> npt.NDArray[np.number[Any]]:
@@ -66,7 +99,6 @@ def _get_constant_value_as_np_array(
     If the result dtype is not supported by numpy (such as int4), the returned numpy will
     be the raw byte array.
     """
-    from coreai._compiler._mlir_libs._coreaiIR import _bindings  # noqa: PLC0415
     from coreai._compiler.ir import RankedTensorType  # noqa: PLC0415
 
     if not constant_op.name.endswith("constant"):
@@ -88,12 +120,7 @@ def _get_constant_value_as_np_array(
         target_shape = constant_op.result.type.shape
         bytes_per_element = constant_op.result.type.element_type.width / 8.0  # type: ignore[attr-defined]
         total_bytes = math.ceil(np.prod(target_shape) * bytes_per_element)
-        bytes_buffer = np.zeros(total_bytes, dtype=np.uint8)
-        # TODO: drop the coreai dependency for copying constant values into arrays.
-        _bindings.compiler.copy_constant_value_to_array(  # type: ignore[attr-defined]
-            constant_op=constant_op,
-            destination=bytes_buffer,
-        )
+        bytes_buffer = _read_dense_resource_bytes(constant_op, total_bytes)
         np_dtype = _infer_np_dtype_from_ranked_tensor_type(constant_op.result.type)
         if np_dtype is not None:
             result = np.frombuffer(bytes_buffer.tobytes(), dtype=np_dtype).reshape(
